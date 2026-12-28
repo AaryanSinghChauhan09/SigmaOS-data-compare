@@ -1,237 +1,680 @@
-//! data-compare — SigmaOS data-compare component
+//! data-compare — structured data comparison engine for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Compares CSV and JSON documents semantically: CSV rows compared as
+//! records (keyed or positional), JSON compared structurally with
+//! path-addressed differences. Reports added/removed/changed entries
+//! rather than line-level hunks (that is `SigmaOS-data-diff`'s job).
+//!
+//! Inspired by `csvcut`/`daff`/`json-diff` conventions; clean-room Rust.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
 
-/// Errors raised by this component.
+/// Comparison errors.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+pub enum CompareError {
+    /// I/O failure.
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    /// Parse failure with context.
+    #[error("{kind} parse error: {msg}")]
+    Parse { kind: &'static str, msg: String },
+    /// Unsupported input format.
+    #[error("unsupported format: {0}")]
+    Unsupported(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// Detected input format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// CSV with header row.
+    Csv,
+    /// JSON document.
+    Json,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// Detect format from file extension, falling back to content sniff.
+pub fn detect_format(path: &Path, bytes: &[u8]) -> Format {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "csv" | "tsv" => return Format::Csv,
+        "json" | "jsonl" | "ndjson" => return Format::Json,
+        _ => {}
     }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+    let trimmed: &[u8] = {
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
+        &bytes[i..]
+    };
+    if trimmed.first() == Some(&b'{') || trimmed.first() == Some(&b'[') {
+        Format::Json
+    } else {
+        Format::Csv
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+// ---------- CSV ----------
+
+/// A parsed CSV table: header + rows of string cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvTable {
+    /// Header names (may contain duplicates — keyed ops use first).
+    pub header: Vec<String>,
+    /// Data rows.
+    pub rows: Vec<Vec<String>>,
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Parse CSV text (RFC 4180 subset: quoted fields, `""` escape,
+/// commas/newlines inside quotes). No multiline-record streaming —
+/// whole input in memory.
+pub fn parse_csv(text: &str) -> Result<CsvTable, CompareError> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut field = String::new();
+    let mut record: Vec<String> = Vec::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    let mut field_started = false;
 
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
                     }
-                    visit(dep, deps, state, order)?;
+                }
+                _ => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if !field_started => {
+                in_quotes = true;
+                field_started = true;
+            }
+            ',' => {
+                record.push(std::mem::take(&mut field));
+                field_started = false;
+            }
+            '\n' | '\r' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                record.push(std::mem::take(&mut field));
+                field_started = false;
+                // skip completely empty trailing record
+                if !(record.len() == 1 && record[0].is_empty() && field.is_empty()) {
+                    rows.push(std::mem::take(&mut record));
+                } else {
+                    record.clear();
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            _ => {
+                field.push(c);
+                field_started = true;
+            }
         }
+    }
+    // final field/record
+    if field_started || !field.is_empty() || !record.is_empty() {
+        record.push(field);
+        rows.push(record);
+    }
+    if rows.is_empty() {
+        return Ok(CsvTable {
+            header: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+    let header = rows.remove(0);
+    Ok(CsvTable { header, rows })
+}
 
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
+/// Serialize a CsvTable back to CSV text.
+pub fn write_csv(t: &CsvTable) -> String {
+    let mut out = String::new();
+    let esc = |s: &str| -> String {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
         }
-        Ok(order)
+    };
+    out.push_str(
+        &t.header
+            .iter()
+            .map(|h| esc(h))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push('\n');
+    for r in &t.rows {
+        out.push_str(&r.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    out
+}
+
+// ---------- JSON ----------
+
+/// Minimal JSON value for comparison (ordered keys preserved via
+/// Vec — duplicate keys are significant).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JVal {
+    /// null
+    Null,
+    /// true/false
+    Bool(bool),
+    /// number (raw text preserved for exactness)
+    Num(String),
+    /// string
+    Str(String),
+    /// array
+    Arr(Vec<JVal>),
+    /// object: Vec of (key, value) pairs
+    Obj(Vec<(String, JVal)>),
+}
+
+/// Parse JSON text into JVal.
+pub fn parse_json(text: &str) -> Result<JVal, CompareError> {
+    let mut p = JsonParser {
+        b: text.as_bytes(),
+        i: 0,
+    };
+    p.ws();
+    let v = p.value()?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(CompareError::Parse {
+            kind: "json",
+            msg: format!("trailing data at byte {}", p.i),
+        });
+    }
+    Ok(v)
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+    fn err(&self, msg: &str) -> CompareError {
+        CompareError::Parse {
+            kind: "json",
+            msg: format!("{msg} at byte {}", self.i),
+        }
+    }
+    fn value(&mut self) -> Result<JVal, CompareError> {
+        self.ws();
+        match self.peek() {
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => Ok(JVal::Str(self.string()?)),
+            Some(b't') => self.lit("true", JVal::Bool(true)),
+            Some(b'f') => self.lit("false", JVal::Bool(false)),
+            Some(b'n') => self.lit("null", JVal::Null),
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
+            _ => Err(self.err("expected value")),
+        }
+    }
+    fn lit(&mut self, s: &str, v: JVal) -> Result<JVal, CompareError> {
+        if self.b[self.i..].starts_with(s.as_bytes()) {
+            self.i += s.len();
+            Ok(v)
+        } else {
+            Err(self.err("bad literal"))
+        }
+    }
+    fn number(&mut self) -> Result<JVal, CompareError> {
+        let start = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        let s = std::str::from_utf8(&self.b[start..self.i])
+            .map_err(|_| self.err("bad utf8 in number"))?;
+        // validate loosely: must parse as f64
+        if s.parse::<f64>().is_err() {
+            return Err(self.err("invalid number"));
+        }
+        Ok(JVal::Num(s.to_string()))
+    }
+    fn string(&mut self) -> Result<String, CompareError> {
+        if self.peek() != Some(b'"') {
+            return Err(self.err("expected string"));
+        }
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.i += 1;
+                    let e = self.peek().ok_or_else(|| self.err("bad escape"))?;
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.i + 4 > self.b.len() {
+                                return Err(self.err("short unicode escape"));
+                            }
+                            let hex = std::str::from_utf8(&self.b[self.i..self.i + 4])
+                                .map_err(|_| self.err("bad unicode escape"))?;
+                            let cp = u32::from_str_radix(hex, 16)
+                                .map_err(|_| self.err("bad unicode escape"))?;
+                            self.i += 4;
+                            // surrogate pair
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.b[self.i..].starts_with(b"\\u")
+                            {
+                                let h2 = std::str::from_utf8(&self.b[self.i + 2..self.i + 6])
+                                    .unwrap_or("");
+                                if let Ok(lo) = u32::from_str_radix(h2, 16) {
+                                    if (0xDC00..0xE000).contains(&lo) {
+                                        self.i += 6;
+                                        let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                                        continue;
+                                    }
+                                }
+                            }
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err(self.err("bad escape")),
+                    }
+                }
+                Some(c) if c < 0x20 => return Err(self.err("raw control char")),
+                _ => {
+                    // collect UTF-8 sequence
+                    let start = self.i;
+                    self.i += 1;
+                    while self.i < self.b.len() && (self.b[self.i] & 0xC0) == 0x80 {
+                        self.i += 1;
+                    }
+                    let s = std::str::from_utf8(&self.b[start..self.i])
+                        .map_err(|_| self.err("bad utf8"))?;
+                    out.push_str(s);
+                }
+            }
+        }
+    }
+    fn array(&mut self) -> Result<JVal, CompareError> {
+        self.i += 1; // [
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(JVal::Arr(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.i += 1;
+                }
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(JVal::Arr(items));
+                }
+                _ => return Err(self.err("expected , or ]")),
+            }
+        }
+    }
+    fn object(&mut self) -> Result<JVal, CompareError> {
+        self.i += 1; // {
+        let mut pairs = Vec::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(JVal::Obj(pairs));
+        }
+        loop {
+            self.ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected object key"));
+            }
+            let key = self.string()?;
+            self.ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err("expected :"));
+            }
+            self.i += 1;
+            let val = self.value()?;
+            pairs.push((key, val));
+            self.ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.i += 1;
+                }
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(JVal::Obj(pairs));
+                }
+                _ => return Err(self.err("expected , or }")),
+            }
+        }
+    }
+}
+
+// ---------- Comparison ----------
+
+/// One reported difference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Diff {
+    /// CSV row present only in old (matched by key or position).
+    CsvRemoved { row: usize, record: Vec<String> },
+    /// CSV row present only in new.
+    CsvAdded { row: usize, record: Vec<String> },
+    /// CSV row matched but cells differ.
+    CsvChanged {
+        row: usize,
+        column: String,
+        old: String,
+        new: String,
+    },
+    /// JSON value at path only in old / different.
+    JsonDiff {
+        path: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
+}
+
+/// Result of a comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// Format compared.
+    pub format: Format,
+    /// All differences found.
+    pub diffs: Vec<Diff>,
+}
+
+impl Report {
+    /// True when no differences.
+    pub fn is_identical(&self) -> bool {
+        self.diffs.is_empty()
+    }
+}
+
+/// Compare two CSV texts. `key` selects a header column used to match
+/// rows; `None` matches positionally.
+pub fn compare_csv(old: &CsvTable, new: &CsvTable, key: Option<&str>) -> Report {
+    let mut diffs = Vec::new();
+    let key_idx = key.and_then(|k| old.header.iter().position(|h| h == k));
+    let new_key_idx = key.and_then(|k| new.header.iter().position(|h| h == k));
+
+    if key.is_some() && (key_idx.is_none() || new_key_idx.is_none()) {
+        diffs.push(Diff::CsvChanged {
+            row: 0,
+            column: "<header>".into(),
+            old: format!("key {:?} missing", key),
+            new: String::new(),
+        });
+        return Report {
+            format: Format::Csv,
+            diffs,
+        };
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
+    // Build key→row maps or positional lists.
+    if let (Some(ki), Some(nki)) = (key_idx, new_key_idx) {
+        let mut old_map: BTreeMap<String, (usize, &Vec<String>)> = BTreeMap::new();
+        for (i, r) in old.rows.iter().enumerate() {
+            let k = r.get(ki).cloned().unwrap_or_default();
+            old_map.insert(k, (i + 2, r)); // +2: header is row 1
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (j, r) in new.rows.iter().enumerate() {
+            let k = r.get(nki).cloned().unwrap_or_default();
+            seen.insert(k.clone());
+            match old_map.get(&k) {
+                None => diffs.push(Diff::CsvAdded {
+                    row: j + 2,
+                    record: r.clone(),
+                }),
+                Some(&(oi, orow)) => {
+                    // compare shared columns by header name
+                    for (ci, h) in old.header.iter().enumerate() {
+                        let nv = match new.header.iter().position(|x| x == h) {
+                            Some(nh) => r.get(nh).cloned().unwrap_or_default(),
+                            None => continue,
+                        };
+                        let ov = orow.get(ci).cloned().unwrap_or_default();
+                        if ov != nv {
+                            diffs.push(Diff::CsvChanged {
+                                row: oi,
+                                column: h.clone(),
+                                old: ov,
+                                new: nv,
+                            });
                         }
                     }
-                    return Err(e);
                 }
-                done += 1;
             }
         }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+        for (k, (oi, orow)) in &old_map {
+            if !seen.contains(k) {
+                diffs.push(Diff::CsvRemoved {
+                    row: *oi,
+                    record: (*orow).clone(),
+                });
+            }
+        }
+        diffs.sort_by_key(|d| match d {
+            Diff::CsvRemoved { row, .. }
+            | Diff::CsvAdded { row, .. }
+            | Diff::CsvChanged { row, .. } => *row,
+            _ => 0,
+        });
+    } else {
+        // positional compare
+        let max = old.rows.len().max(new.rows.len());
+        for i in 0..max {
+            match (old.rows.get(i), new.rows.get(i)) {
+                (Some(a), Some(b)) => {
+                    let cols = a.len().max(b.len());
+                    for c in 0..cols {
+                        let av = a.get(c).cloned().unwrap_or_default();
+                        let bv = b.get(c).cloned().unwrap_or_default();
+                        if av != bv {
+                            diffs.push(Diff::CsvChanged {
+                                row: i + 2,
+                                column: old
+                                    .header
+                                    .get(c)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("col{}", c + 1)),
+                                old: av,
+                                new: bv,
+                            });
+                        }
                     }
                 }
+                (Some(a), None) => {
+                    diffs.push(Diff::CsvRemoved {
+                        row: i + 2,
+                        record: a.clone(),
+                    });
+                }
+                (None, Some(b)) => {
+                    diffs.push(Diff::CsvAdded {
+                        row: i + 2,
+                        record: b.clone(),
+                    });
+                }
+                (None, None) => {}
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    }
+    Report {
+        format: Format::Csv,
+        diffs,
+    }
+}
+
+/// Compare two JSON values recursively, emitting path-addressed diffs.
+pub fn compare_json(old: &JVal, new: &JVal) -> Vec<Diff> {
+    let mut out = Vec::new();
+    json_diff(old, new, "$".to_string(), &mut out);
+    out
+}
+
+fn json_diff(old: &JVal, new: &JVal, path: String, out: &mut Vec<Diff>) {
+    match (old, new) {
+        (JVal::Obj(a), JVal::Obj(b)) => {
+            // union of keys in order: old keys then new-only keys
+            let mut keys: Vec<String> = Vec::new();
+            for (k, _) in a {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+            for (k, _) in b {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+            for k in keys {
+                let av = a.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v);
+                let bv = b.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v);
+                let p = format!("{path}.{k}");
+                match (av, bv) {
+                    (Some(x), Some(y)) => json_diff(x, y, p, out),
+                    (Some(x), None) => out.push(Diff::JsonDiff {
+                        path: p,
+                        old: Some(jval_brief(x)),
+                        new: None,
+                    }),
+                    (None, Some(y)) => out.push(Diff::JsonDiff {
+                        path: p,
+                        old: None,
+                        new: Some(jval_brief(y)),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+        (JVal::Arr(a), JVal::Arr(b)) => {
+            let max = a.len().max(b.len());
+            for i in 0..max {
+                let p = format!("{path}[{i}]");
+                match (a.get(i), b.get(i)) {
+                    (Some(x), Some(y)) => json_diff(x, y, p, out),
+                    (Some(x), None) => out.push(Diff::JsonDiff {
+                        path: p,
+                        old: Some(jval_brief(x)),
+                        new: None,
+                    }),
+                    (None, Some(y)) => out.push(Diff::JsonDiff {
+                        path: p,
+                        old: None,
+                        new: Some(jval_brief(y)),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ => {
+            if old != new {
+                out.push(Diff::JsonDiff {
+                    path,
+                    old: Some(jval_brief(old)),
+                    new: Some(jval_brief(new)),
+                });
+            }
+        }
+    }
+}
+
+/// Compact rendering of a JVal for diff reports.
+pub fn jval_brief(v: &JVal) -> String {
+    match v {
+        JVal::Null => "null".into(),
+        JVal::Bool(b) => b.to_string(),
+        JVal::Num(n) => n.clone(),
+        JVal::Str(s) => format!("\"{s}\""),
+        JVal::Arr(a) => format!("[{} items]", a.len()),
+        JVal::Obj(o) => format!("{{{} keys}}", o.len()),
+    }
+}
+
+/// Load + compare two files end-to-end.
+pub fn compare_files(
+    old_path: &Path,
+    new_path: &Path,
+    csv_key: Option<&str>,
+) -> Result<Report, CompareError> {
+    let ob = fs::read(old_path)?;
+    let nb = fs::read(new_path)?;
+    let fmt = detect_format(old_path, &ob);
+    match fmt {
+        Format::Csv => {
+            let ot = String::from_utf8(ob).map_err(|_| CompareError::Parse {
+                kind: "csv",
+                msg: "not utf-8".into(),
+            })?;
+            let nt = String::from_utf8(nb).map_err(|_| CompareError::Parse {
+                kind: "csv",
+                msg: "not utf-8".into(),
+            })?;
+            let oc = parse_csv(&ot)?;
+            let nc = parse_csv(&nt)?;
+            Ok(compare_csv(&oc, &nc, csv_key))
+        }
+        Format::Json => {
+            let ot = String::from_utf8(ob).map_err(|_| CompareError::Parse {
+                kind: "json",
+                msg: "not utf-8".into(),
+            })?;
+            let nt = String::from_utf8(nb).map_err(|_| CompareError::Parse {
+                kind: "json",
+                msg: "not utf-8".into(),
+            })?;
+            let oj = parse_json(&ot)?;
+            let nj = parse_json(&nt)?;
+            let diffs = compare_json(&oj, &nj);
+            Ok(Report {
+                format: Format::Json,
+                diffs,
+            })
         }
     }
 }
@@ -240,206 +683,99 @@ impl ComponentRegistry {
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn csv_parse_basic() {
+        let t = parse_csv("a,b\n1,2\n3,4\n").unwrap();
+        assert_eq!(t.header, vec!["a", "b"]);
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0], vec!["1", "2"]);
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    fn csv_parse_quotes() {
+        let t = parse_csv("a,b\n\"x,y\",\"he said \"\"hi\"\"\"\n").unwrap();
+        assert_eq!(t.rows[0][0], "x,y");
+        assert_eq!(t.rows[0][1], "he said \"hi\"");
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
+    fn csv_roundtrip() {
+        let t = parse_csv("a,b\n\"x,y\",2\n").unwrap();
+        let s = write_csv(&t);
+        let t2 = parse_csv(&s).unwrap();
+        assert_eq!(t, t2);
     }
 
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
     #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
+    fn csv_positional_diff() {
+        let a = parse_csv("h1,h2\n1,x\n2,y\n").unwrap();
+        let b = parse_csv("h1,h2\n1,x\n2,Z\n3,w\n").unwrap();
+        let r = compare_csv(&a, &b, None);
+        assert!(!r.is_identical());
+        assert!(r.diffs.iter().any(|d| matches!(d, Diff::CsvChanged { .. })));
+        assert!(r.diffs.iter().any(|d| matches!(d, Diff::CsvAdded { .. })));
     }
 
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
+    #[test]
+    fn csv_keyed_diff() {
+        let a = parse_csv("id,name,v\n1,a,1.0\n2,b,2.0\n").unwrap();
+        let b = parse_csv("id,name,v\n2,b,9.9\n3,c,3.0\n").unwrap();
+        let r = compare_csv(&a, &b, Some("id"));
+        assert!(r.diffs.iter().any(|d| matches!(d, Diff::CsvRemoved { .. })));
+        assert!(r.diffs.iter().any(|d| matches!(d, Diff::CsvAdded { .. })));
+        assert!(r
+            .diffs
+            .iter()
+            .any(|d| matches!(d, Diff::CsvChanged { column, .. } if column == "v")));
     }
 
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
+    #[test]
+    fn json_parse_nested() {
+        let v = parse_json(r#"{"a":[1,{"b":"x"}],"c":null}"#).unwrap();
+        match v {
+            JVal::Obj(p) => assert_eq!(p.len(), 2),
+            _ => panic!("not obj"),
         }
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn json_diff_paths() {
+        let a = parse_json(r#"{"a":1,"b":{"c":2}}"#).unwrap();
+        let b = parse_json(r#"{"a":1,"b":{"c":3},"d":4}"#).unwrap();
+        let d = compare_json(&a, &b);
+        assert_eq!(d.len(), 2);
+        assert!(d
+            .iter()
+            .any(|x| matches!(x, Diff::JsonDiff { path, .. } if path == "$.b.c")));
+        assert!(d
+            .iter()
+            .any(|x| matches!(x, Diff::JsonDiff { path, .. } if path == "$.d")));
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn json_identical() {
+        let a = parse_json(r#"{"x":[1,2]}"#).unwrap();
+        let b = parse_json(r#"{"x":[1,2]}"#).unwrap();
+        assert!(compare_json(&a, &b).is_empty());
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn detect_by_ext() {
+        assert_eq!(detect_format(Path::new("a.csv"), b"x"), Format::Csv);
+        assert_eq!(detect_format(Path::new("a.json"), b"x"), Format::Json);
+        assert_eq!(detect_format(Path::new("a"), b"{\"k\":1}"), Format::Json);
+        assert_eq!(detect_format(Path::new("a"), b"h1,h2\n1,2"), Format::Csv);
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn json_string_escapes() {
+        let v = parse_json(r#""a\nb\u0041""#).unwrap();
+        assert_eq!(v, JVal::Str("a\nbA".into()));
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn json_surrogate_pair() {
+        let v = parse_json(r#""\uD83D\uDE00""#).unwrap();
+        assert_eq!(v, JVal::Str("😀".into()));
     }
 }

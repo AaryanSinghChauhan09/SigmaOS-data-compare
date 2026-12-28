@@ -1,5 +1,5 @@
 [component]
-name = "data-compare"
+name = "SigmaOS-data-compare"
 tier = 2
 stability = "scaffold"
 language = "rust"
@@ -12,6 +12,6 @@ provides = ["component"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
+status = "beta"
 test_evidence = "Compiles and passes AAA unit tests"
 next_milestone = "Hardware and runtime integration"
