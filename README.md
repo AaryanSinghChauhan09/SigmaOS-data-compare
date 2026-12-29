@@ -1,4 +1,4 @@
-# SigmaOS-data-compare
+# SigmaOS-SigmaOS-data-compare
 
 Structured data comparison for SigmaOS — semantic CSV and JSON diff
 (row-level and path-level), complementing `SigmaOS-data-diff`'s

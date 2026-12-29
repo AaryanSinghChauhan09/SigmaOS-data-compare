@@ -1,4 +1,4 @@
-# STATUS — SigmaOS-data-compare
+# STATUS — SigmaOS-SigmaOS-data-compare
 
 - Status: Beta
 - Implementation: complete
