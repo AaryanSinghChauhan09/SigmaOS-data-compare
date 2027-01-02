@@ -1,0 +1,1 @@
+**SigmaOS-data-compare** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-data-compare) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-data-compare/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
