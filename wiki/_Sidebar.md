@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [data-compare_Wiki](data-compare_Wiki.md) — SigmaOS-data-compare Component Wiki
+- [Development-Plan](Development-Plan.md) — SigmaOS-data-compare — Development Plan
 
 ## Fleet
 
